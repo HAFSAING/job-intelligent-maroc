@@ -1,16 +1,13 @@
-"""
-DAG : Job Intelligent Pipeline (parallèle)
-============================================
-Pipeline :
-1. Les 4 scrapers tournent EN PARALLÈLE (gain de temps)
-2. dbt run lance après que TOUS les scrapers soient finis
-3. Bronze → Silver → Gold
-"""
-
 from datetime import datetime, timedelta
 from airflow import DAG
 from airflow.operators.bash import BashOperator
 from airflow.operators.empty import EmptyOperator
+
+# ====== Chemins Docker ======
+PROJECT_DIR = "/opt/airflow"
+PYTHON      = "/usr/bin/python3"
+SCRAPERS    = f"{PROJECT_DIR}/scrapers"
+DBT_DIR     = f"{PROJECT_DIR}/dbt_project"
 
 # ====== Arguments par défaut ======
 default_args = {
@@ -18,52 +15,53 @@ default_args = {
     "depends_on_past": False,
     "email_on_failure": False,
     "retries": 1,
-    "retry_delay": timedelta(minutes=2),
+    "retry_delay": timedelta(minutes=5),
 }
 
 # ====== Définition du DAG ======
 with DAG(
     dag_id="job_intelligent_pipeline",
-    description="Pipeline parallèle : 4 scrapers + dbt (Bronze → Silver → Gold)",
+    description="Pipeline séquentiel : Rekrute → Dreamjob → Indeed → LinkedIn → dbt",
     default_args=default_args,
     start_date=datetime(2026, 4, 26),
-    schedule=None,                          # Lancement manuel
+    schedule=None,
     catchup=False,
-    max_active_tasks=4,                     # Max 4 tâches en parallèle
+    max_active_tasks=1,
     tags=["job-intelligent", "scraping", "dbt"],
 ) as dag:
 
     start = EmptyOperator(task_id="start")
-    end = EmptyOperator(task_id="end")
+    end   = EmptyOperator(task_id="end")
 
-    # --- 4 scrapers EN PARALLÈLE ---
     scrape_rekrute = BashOperator(
         task_id="scrape_rekrute",
-        bash_command="cd /opt/airflow/scrapers && python rekrute_scraper.py",
+        bash_command=f"cd {SCRAPERS} && {PYTHON} rekrute_scraper.py",
+        execution_timeout=timedelta(minutes=30),
     )
 
     scrape_dreamjob = BashOperator(
         task_id="scrape_dreamjob",
-        bash_command="cd /opt/airflow/scrapers && python dreamjob_scraper.py",
+        bash_command=f"cd {SCRAPERS} && {PYTHON} dreamjob_scraper.py",
+        execution_timeout=timedelta(minutes=30),
     )
 
     scrape_indeed = BashOperator(
         task_id="scrape_indeed",
-        bash_command="cd /opt/airflow/scrapers && python indeed_scraper.py",
+        bash_command=f"cd {SCRAPERS} && {PYTHON} indeed_scraper.py",
+        execution_timeout=timedelta(minutes=30),
     )
 
     scrape_linkedin = BashOperator(
         task_id="scrape_linkedin",
-        bash_command="cd /opt/airflow/scrapers && python linkedin_scraper.py",
+        bash_command=f"cd {SCRAPERS} && {PYTHON} linkedin_scraper.py",
+        execution_timeout=timedelta(minutes=30),
     )
 
-    # --- dbt run après TOUS les scrapers ---
     dbt_run = BashOperator(
         task_id="dbt_run",
-        bash_command="cd /opt/airflow/dbt_project && dbt run",
+        bash_command=f"cd {DBT_DIR} && /home/airflow/.local/bin/dbt run --profiles-dir {SCRAPERS} --profile job_intelligent",
+        execution_timeout=timedelta(minutes=20),
     )
 
-    # ====== Orchestration parallèle ======
-    # start déclenche les 4 scrapers en même temps
-    # dbt_run attend que TOUS les scrapers soient finis (fan-in)
-    start >> [scrape_rekrute, scrape_dreamjob, scrape_indeed, scrape_linkedin] >> dbt_run >> end
+    # Séquentiel : un après l'autre
+    start >> scrape_rekrute >> scrape_dreamjob >> scrape_indeed >> scrape_linkedin >> dbt_run >> end

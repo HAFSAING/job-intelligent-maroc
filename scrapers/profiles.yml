@@ -1,0 +1,12 @@
+job_intelligent:
+  outputs:
+    dev:
+      type: postgres
+      host: aws-0-eu-west-1.pooler.supabase.com
+      port: 5432
+      user: postgres.tguextlgafmbvzdkthfu
+      password: Hafsa--123HE
+      dbname: postgres
+      schema: silver
+      threads: 4
+  target: dev

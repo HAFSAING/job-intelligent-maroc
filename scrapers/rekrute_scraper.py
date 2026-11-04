@@ -1,8 +1,9 @@
 """
-Scraper ReKrute.com - Version finale
-- Toutes les infos sont sur la page de liste
-- Extraction du nom d'entreprise via le logo (alt/title)
-- Encodage UTF-8 forcé
+Scraper ReKrute.com - Mode Target (anti-doublon)
+=================================================
+- Scrape jusqu'à TARGET_NEW nouvelles offres
+- Skip automatiquement les URLs déjà en base
+- Continue à paginer pour compenser les skips
 - Insère dans bronze.rekrute_raw
 """
 
@@ -11,11 +12,12 @@ import requests
 import pandas as pd
 from bs4 import BeautifulSoup
 from datetime import datetime
-from config import engine
+from config import engine, get_existing_urls
 
-BASE_URL = "https://www.rekrute.com/offres.html"
-KEYWORD = "data"
-NB_PAGES = 5
+BASE_URL   = "https://www.rekrute.com/offres.html"
+KEYWORD    = "data"
+TARGET_NEW = 100  # Nouvelles offres souhaitées
+MAX_PAGES  = 50   # Sécurité : max pages à scraper
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -26,11 +28,6 @@ HEADERS = {
 
 
 def extract_field_from_li(li, label):
-    """
-    Extrait la valeur d'un <li> contenant un label texte + des <a>.
-    Exemple : <li>"Secteur d'activité : "<a>Agence pub</a> - <a>Conseil</a></li>
-    → renvoie "Agence pub - Conseil"
-    """
     text = li.get_text(separator=" ", strip=True)
     if label in text:
         values = [a.get_text(strip=True) for a in li.find_all("a")]
@@ -41,9 +38,6 @@ def extract_field_from_li(li, label):
 
 
 def parse_offer(li_offer):
-    """Parse un <li class='post-id'> et retourne un dict avec toutes les infos."""
-
-    # === ENTREPRISE (depuis le logo alt/title) ===
     company = None
     logo = li_offer.find("img", class_="photo")
     if logo:
@@ -52,7 +46,6 @@ def parse_offer(li_offer):
         elif logo.has_attr("title") and logo["title"].strip():
             company = logo["title"].strip()
 
-    # === TITRE + URL ===
     title_tag = li_offer.find("a", class_="titreJob")
     title = title_tag.get_text(strip=True) if title_tag else None
 
@@ -61,30 +54,22 @@ def parse_offer(li_offer):
         href = title_tag["href"]
         offer_url = href if href.startswith("http") else "https://www.rekrute.com" + href
 
-    # === LOCALISATION (extraite du titre, format "... | Ville (Maroc)") ===
     location = None
     if title and "|" in title:
         location = title.split("|")[-1].strip()
         title = title.split("|")[0].strip()
 
-    # === DESCRIPTION & SUMMARY (depuis les <div class="info">) ===
     info_divs = li_offer.find_all("div", class_="info")
-    description = ""
-    summary = ""
-
+    description, summary = "", ""
     if len(info_divs) >= 1:
-        # 1er div info = résumé court (mots-clés correspondants à la recherche)
         spans = info_divs[0].find_all("span")
         if spans:
             summary = " ".join(s.get_text(strip=True) for s in spans)
-
     if len(info_divs) >= 2:
-        # 2ème div info = description complète du poste
         spans = info_divs[1].find_all("span")
         if spans:
             description = spans[-1].get_text(separator=" ", strip=True)
 
-    # === DATE DE PUBLICATION ===
     date_tag = li_offer.find("em", class_="date")
     posted_date = None
     if date_tag:
@@ -92,9 +77,7 @@ def parse_offer(li_offer):
         if len(date_spans) >= 2:
             posted_date = f"du {date_spans[0].get_text(strip=True)} au {date_spans[1].get_text(strip=True)}"
 
-    # === MÉTADONNÉES (Secteur, Fonction, Expérience, Niveau, Contrat) ===
     sector = function = experience = education = contract_type = None
-
     for ul in li_offer.find_all("ul"):
         for li in ul.find_all("li"):
             txt = li.get_text(separator=" ", strip=True)
@@ -119,88 +102,86 @@ def parse_offer(li_offer):
                 contract_type = ct
 
     return {
-        "job_title": title,
-        "company": company,
-        "location": location,
-        "summary": summary,
-        "description": description,
-        "sector": sector,
-        "function": function,
-        "experience": experience,
-        "education": education,
-        "contract_type": contract_type,
-        "posted_date": posted_date,
-        "url": offer_url,
-        "source": "rekrute",
-        "scraped_at": datetime.now()
+        "job_title": title, "company": company, "location": location,
+        "summary": summary, "description": description, "sector": sector,
+        "function": function, "experience": experience, "education": education,
+        "contract_type": contract_type, "posted_date": posted_date,
+        "url": offer_url, "source": "rekrute", "scraped_at": datetime.now()
     }
 
 
 def scrape_page(page_num):
     url = f"{BASE_URL}?keyword={KEYWORD}&p={page_num}"
-    print(f"\n📄 Page {page_num} : {url}")
-
-    r = requests.get(url, headers=HEADERS, timeout=15)
-    r.encoding = "utf-8"  # Force UTF-8 pour les accents
-
-    soup = BeautifulSoup(r.text, "lxml")
-
-    job_list = soup.find("ul", id="post-data")
-    if not job_list:
-        print("   ❌ Aucune liste trouvée")
+    try:
+        r = requests.get(url, headers=HEADERS, timeout=15)
+        r.encoding = "utf-8"
+        soup = BeautifulSoup(r.text, "lxml")
+        job_list = soup.find("ul", id="post-data")
+        if not job_list:
+            return []
+        return [parse_offer(o) for o in job_list.find_all("li", class_="post-id")]
+    except Exception as e:
+        print(f"   ❌ Erreur page {page_num} : {e}")
         return []
-
-    offers = job_list.find_all("li", class_="post-id")
-    print(f"   ✅ {len(offers)} offres trouvées")
-
-    results = []
-    for i, offer in enumerate(offers, 1):
-        try:
-            data = parse_offer(offer)
-            company_str = data['company'] or '???'
-            title_str = data['job_title'][:50] if data['job_title'] else 'sans titre'
-            print(f"   [{i}/{len(offers)}] [{company_str}] {title_str}")
-            results.append(data)
-        except Exception as e:
-            print(f"   ⚠️  Erreur sur une offre : {e}")
-            continue
-
-    return results
 
 
 def main():
     print("=" * 60)
-    print("🚀 SCRAPER REKRUTE - Version finale")
-    print(f"   Mot-clé : '{KEYWORD}' | Pages : {NB_PAGES}")
+    print("🚀 SCRAPER REKRUTE - Mode Target")
+    print(f"   Objectif : {TARGET_NEW} nouvelles offres | Max : {MAX_PAGES} pages")
     print("=" * 60)
 
-    all_offers = []
-    for page in range(1, NB_PAGES + 1):
+    # Chargement unique des URLs existantes
+    existing_urls = get_existing_urls("rekrute_raw")
+
+    new_offers = []
+    nb_skipped = 0
+    page = 1
+
+    while len(new_offers) < TARGET_NEW and page <= MAX_PAGES:
+        print(f"\n📄 Page {page} | ✅ {len(new_offers)}/{TARGET_NEW} nouvelles | ♻️ {nb_skipped} skippées")
         offers = scrape_page(page)
-        all_offers.extend(offers)
+
+        if not offers:
+            print("   ⏹️  Plus d'offres disponibles")
+            break
+
+        for offer in offers:
+            url = offer.get("url")
+            if not url:
+                continue
+
+            if url in existing_urls:
+                nb_skipped += 1
+                print(f"   ♻️  Skip : {(offer.get('job_title') or '')[:55]}")
+            else:
+                new_offers.append(offer)
+                existing_urls.add(url)  # évite doublons intra-run
+                print(f"   ✅ Nouveau [{len(new_offers)}/{TARGET_NEW}] : {(offer.get('job_title') or '')[:45]}")
+
+            if len(new_offers) >= TARGET_NEW:
+                print(f"\n🎯 Objectif {TARGET_NEW} atteint !")
+                break
+
+        page += 1
         time.sleep(1)
 
-    if not all_offers:
-        print("\n❌ Aucune offre récupérée.")
+    if not new_offers:
+        print("\n⚠️  Aucune nouvelle offre trouvée.")
         return
 
-    df = pd.DataFrame(all_offers)
+    df = pd.DataFrame(new_offers)
     print(f"\n📊 RÉCAPITULATIF")
-    print(f"   • Total offres scrapées  : {len(df)}")
-    print(f"   • Avec entreprise        : {df['company'].notna().sum()}")
-    print(f"   • Avec localisation      : {df['location'].notna().sum()}")
-    print(f"   • Avec description (>50) : {df['description'].apply(lambda x: len(x) > 50 if x else False).sum()}")
-    print(f"   • Avec secteur           : {df['sector'].notna().sum()}")
-    print(f"   • Avec contrat           : {df['contract_type'].notna().sum()}")
+    print(f"   • Nouvelles offres   : {len(df)}")
+    print(f"   • Offres skippées    : {nb_skipped}")
+    print(f"   • Pages parcourues   : {page - 1}")
+    print(f"   • Avec entreprise    : {df['company'].notna().sum()}")
+    print(f"   • Avec localisation  : {df['location'].notna().sum()}")
+    print(f"   • Avec secteur       : {df['sector'].notna().sum()}")
+    print(f"   • Avec contrat       : {df['contract_type'].notna().sum()}")
 
-    df.to_sql(
-        "rekrute_raw",
-        engine,
-        schema="bronze",
-        if_exists="append",
-        index=False
-    )
-    print(f"\n✅ {len(df)} offres insérées dans bronze.rekrute_raw")
+    df.to_sql("rekrute_raw", engine, schema="bronze", if_exists="append", index=False)
+    print(f"\n✅ {len(df)} nouvelles offres insérées dans bronze.rekrute_raw")
     print("=" * 60)
 
 
